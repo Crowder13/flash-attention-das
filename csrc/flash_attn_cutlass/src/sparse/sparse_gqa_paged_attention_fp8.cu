@@ -5,6 +5,7 @@
 // The shared MMAC and generic kernels live in sparse_gqa_paged_attention.h.
 // Scales remain device pointers, including during graph replay.
 #include "sparse_gqa_paged_attention.h"
+#include "sparse_gqa_paged_g8.h"
 #include <c10/util/Float8_e4m3fn.h>
 #include <c10/util/Float8_e5m2.h>
 #include <hip/hip_fp16.h>
@@ -166,18 +167,10 @@ struct Fp8Cache {
 __device__ __forceinline__ void paged_widen_e5(uint32_t bits, uint32_t *words) {
     static_assert(sizeof(__half2) == 4, "two packed binary16 values required");
     static_assert(sizeof(float2) == 8, "two packed FP32 values required");
-    // V_PERM(src0, src1): selectors 4..7 name src0, 0..3 name src1.
-    // Produce [0,b0,0,b1] and [0,b2,0,b3] in little-endian byte order.
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx936__) || defined(__gfx938__) || defined(__gfx92a__))
-    const uint32_t lo_bits = __builtin_amdgcn_perm(bits, 0u, 0x05000400u);
-    const uint32_t hi_bits = __builtin_amdgcn_perm(bits, 0u, 0x07000600u);
-#else
-    const uint32_t lo_bits = ((bits & 0xffu) << 8) | ((bits & 0xff00u) << 16);
-    const uint32_t hi_bits = ((bits >> 8) & 0xff00u) | (bits & 0xff000000u);
-#endif
+    const auto halves = paged_e5_half4(bits);
     __half2 lo_half, hi_half;
-    __builtin_memcpy(&lo_half, &lo_bits, 4);
-    __builtin_memcpy(&hi_half, &hi_bits, 4);
+    __builtin_memcpy(&lo_half, &halves, 4);
+    __builtin_memcpy(&hi_half, reinterpret_cast<const char *>(&halves) + 4, 4);
     const float2 lo = __half22float2(lo_half);
     const float2 hi = __half22float2(hi_half);
     __builtin_memcpy(words, &lo, 8);
@@ -285,20 +278,8 @@ template <class SourceCache> struct CompactVPagedCache : MixedPagedCache<SourceC
     __device__ static __forceinline__ sparse_attention_detail::mmac::Half4 lane_v(const VFragment* values,
                                                                                   int d) {
         const int chunk = d / 4, component = d % 4;
-        uint32_t packed;
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx936__) || defined(__gfx938__))
-        // First collect two chosen bytes per pair; their unused high bytes do
-        // not matter. The third perm forms [token0,token1,token2,token3].
-        const uint32_t selector = uint32_t(component) | (uint32_t(component + 4) << 8);
-        const uint32_t ab = __builtin_amdgcn_perm(values[4 + chunk], values[chunk], selector);
-        const uint32_t cd = __builtin_amdgcn_perm(values[12 + chunk], values[8 + chunk], selector);
-        packed = __builtin_amdgcn_perm(cd, ab, 0x05040100u);
-#else
-        const int shift = component * 8;
-        packed = ((values[chunk] >> shift) & 0xffu) | (((values[4 + chunk] >> shift) & 0xffu) << 8) |
-                 (((values[8 + chunk] >> shift) & 0xffu) << 16) |
-                 (((values[12 + chunk] >> shift) & 0xffu) << 24);
-#endif
+        const uint32_t packed = paged_pack_v_column(values[chunk], values[4 + chunk],
+                                                   values[8 + chunk], values[12 + chunk], component);
         // Private preparation already canonicalized every NaN byte. Decode
         // exactly four selected values once, rather than four complete words.
         return SourceCache::decode4_canonical(packed);
@@ -754,8 +735,8 @@ __global__ void sparse_gqa_paged_attention_last_tile_kernel(
 }
 
 // ---- G8 ordering and the independent G8/G12 wave reader ----
-// Inspect a small number of adjacent queries. This hint may change the
-// order of independent CTAs, never the order of tokens inside attention.
+// Sample locality and adjacent queries to select a candidate reader.
+// Samples are scheduling hints only. Both paired readers recheck the full input.
 // A complete grouped wave resolves 64 four-token runs. For short pages
 // the compact reader uses one independent address per lane instead.
 constexpr int kGroupedAddressSpan = 64 * 4;
@@ -765,8 +746,8 @@ template<class Reader> inline constexpr bool kG8Compact<G8CompactReader<Reader>>
 constexpr int kOrderWaves = 8;
 static_assert(kMinHalfSlots >= 4 * 64, "G8 order probe reads four slots per lane");
 template <int Unused = 0>
-__global__ void g8_order_probe(const int *ids, const int *requests, int64_t rows,
-                               int64_t stride, int *policy) {
+__global__ __launch_bounds__(64 * kOrderWaves) void g8_order_probe(const int *ids, const int *requests, int64_t rows,
+                               int64_t stride, int *policy, bool try_packed) {
 #if defined(__gfx936__)
     const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
     const int64_t row = 2 * ((2 * wave + 1) * (rows / 2) / (2 * kOrderWaves));
@@ -774,7 +755,8 @@ __global__ void g8_order_probe(const int *ids, const int *requests, int64_t rows
     const int *a = ids + row * stride, *b = a + stride;
     const int l = a[4 * lane], r = b[4 * lane];
     const bool grouped = l >= 0 && r >= 0 && ((l | r) & 3) == 0 &&
-                         a[4 * lane + 3] == l + 3 && b[4 * lane + 3] == r + 3;
+                         uint32_t(a[4 * lane + 3]) == uint32_t(l) + 3 &&
+                         uint32_t(b[4 * lane + 3]) == uint32_t(r) + 3;
     const int prev = __shfl_up(l, 1, 64);
     const int near = __popcll(__ballot(lane > 0 && (prev >> 8) == (l >> 8)));
     bool hit = false;
@@ -786,17 +768,20 @@ __global__ void g8_order_probe(const int *ids, const int *requests, int64_t rows
     // have little in common. Preserve the usual order if inconclusive.
     const bool low = ok && near >= 8 && common <= 8;
     const bool aligned_pair = __ballot(l != r) == 0 && requests[row] == requests[row+1];
-    if (!lane) votes[wave] = aligned_pair ? 2 : int(low);
+    if (!lane) votes[wave] = aligned_pair ? 2 : (low ? 1 : (ok ? g8_pair::kPolicy : 0));
     __syncthreads();
     if (threadIdx.x == 0) {
-        int spread = 0, matched = 0;
+        int spread = 0, matched = 0, grouped_pairs = 0;
 #pragma unroll
         for (int i = 0; i < kOrderWaves; ++i) {
             spread += votes[i] == 1;
             matched += votes[i] == 2;
+            grouped_pairs += votes[i] == g8_pair::kPolicy;
         }
         // A sample is only a hint. The paired reader rechecks every slot.
-        *policy = matched >= kOrderWaves-1 ? 2 : int(spread >= kOrderWaves-1);
+        if (matched >= kOrderWaves - 1) *policy = 2;
+        else if (spread >= kOrderWaves - 1) *policy = 1;
+        else *policy = try_packed && grouped_pairs >= kOrderWaves / 2 ? g8_pair::kPolicy : 0;
     }
 #endif
 }
@@ -846,7 +831,8 @@ __global__ __launch_bounds__(Rows * 64) void sparse_gqa_paged_attention_half_qk_
             int mismatch = 0;
             for (int i=lane; i<topk; i+=64) mismatch |= x[i]^y[i];
             if (__ballot(mismatch != 0)) return;
-        } else if (!Compact && policy == 2 && index_order[1 + (row/2)*gridDim.y + blockIdx.y]) {
+        } else if (!Compact && (policy == 2 || policy == g8_pair::kPolicy) &&
+                   index_order[1 + (row / 2) * gridDim.y + blockIdx.y]) {
             return;
         }
         if (policy == 1) {
@@ -1477,13 +1463,17 @@ void Fp8Launch::launch_direct(SmallGroupPagedSchedule schedule, bool use_half, b
                         // Compact reads only the policy. Pair flags are per two rows and KV head.
                         const int64_t flags = compact ? 0 : ((q.size(0) + 1) / 2) * k_cache.size(2);
                         auto order = at::empty({1 + flags}, logical_indices.options());
+                        const bool try_packed = g8_pair::eligible(*this);
                         g8_order_probe<><<<1, kOrderWaves * 64, 0, stream>>>(
                             logical_indices.data_ptr<int32_t>(), token_to_req.data_ptr<int32_t>(),
-                            q.size(0), logical_indices.stride(0), order.data_ptr<int32_t>());
+                            q.size(0), logical_indices.stride(0), order.data_ptr<int32_t>(), try_packed);
                         C10_CUDA_KERNEL_LAUNCH_CHECK();
                         if (compact) {
                             emit(std::true_type{}, std::true_type{}, std::false_type{}, order.data_ptr<int32_t>());
                         } else {
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)
+                            if (try_packed) g8_pair::launch(*this, order.data_ptr<int32_t>());
+#endif
                             emit(std::true_type{}, std::false_type{}, std::true_type{}, order.data_ptr<int32_t>());
                             C10_CUDA_KERNEL_LAUNCH_CHECK();
                             emit(std::true_type{}, std::false_type{}, std::false_type{}, order.data_ptr<int32_t>());

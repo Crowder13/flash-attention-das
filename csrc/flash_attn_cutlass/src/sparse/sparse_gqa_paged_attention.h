@@ -98,31 +98,41 @@ __device__ __forceinline__ void sparse_half_qk_dot(
 #endif
 }
 
-// Widen two E5M2 words already resident in the consuming lane.
+// An E5M2 byte is the high byte of an exact binary16 representation.
+// Keep byte placement identical for the direct, prepared and paired readers.
+__device__ __forceinline__ sparse_attention_detail::mmac::Half4 paged_e5_half4(uint32_t bits) {
+    using namespace sparse_attention_detail::mmac;
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx936__) || defined(__gfx938__) || defined(__gfx92a__))
+    const Words2 packed = {__builtin_amdgcn_perm(bits, 0u, 0x05000400u),
+                           __builtin_amdgcn_perm(bits, 0u, 0x07000600u)};
+#else
+    const Words2 packed = {((bits & 0xffu) << 8) | ((bits & 0xff00u) << 16),
+                           ((bits >> 8) & 0xff00u) | (bits & 0xff000000u)};
+#endif
+    Half4 result;
+    __builtin_memcpy(&result, &packed, sizeof(result));
+    return result;
+}
+
 __device__ __forceinline__ sparse_attention_detail::mmac::Vec8 sparse_local_half_key(
     uint32_t lo, uint32_t hi) {
-    auto half4 = [](uint32_t bits) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx936__) || defined(__gfx938__) || defined(__gfx92a__))
-        const sparse_attention_detail::mmac::Words2 packed = {
-            __builtin_amdgcn_perm(bits, 0u, 0x05000400u),
-            __builtin_amdgcn_perm(bits, 0u, 0x07000600u)};
+    return {paged_e5_half4(lo), paged_e5_half4(hi)};
+}
+
+// One column from four token words, in token order.
+__device__ __forceinline__ uint32_t paged_pack_v_column(
+    uint32_t a, uint32_t b, uint32_t c, uint32_t d, int component) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx936__) || defined(__gfx938__))
+    const uint32_t selector = uint32_t(component) | (uint32_t(component + 4) << 8);
+    const uint32_t ab = __builtin_amdgcn_perm(b, a, selector);
+    const uint32_t cd = __builtin_amdgcn_perm(d, c, selector);
+    return __builtin_amdgcn_perm(cd, ab, 0x05040100u);
 #else
-        const sparse_attention_detail::mmac::Words2 packed = {
-            ((bits & 0xffu) << 8) | ((bits & 0xff00u) << 16),
-            ((bits >> 8) & 0xff00u) | (bits & 0xff000000u)};
+    const int shift = component * 8;
+    return ((a >> shift) & 0xffu) | (((b >> shift) & 0xffu) << 8) |
+           (((c >> shift) & 0xffu) << 16) | (((d >> shift) & 0xffu) << 24);
 #endif
-        sparse_attention_detail::mmac::Half4 result;
-        __builtin_memcpy(&result, &packed, 8);
-        return result;
-    };
-    return {half4(lo), half4(hi)};
 }
-
-__device__ __forceinline__ sparse_attention_detail::mmac::Vec8 sparse_half_key(
-    uint32_t key_lo, uint32_t key_hi, int lane) {
-    return sparse_local_half_key(__shfl(key_lo, lane, 64), __shfl(key_hi, lane, 64));
-}
-
 
 __device__ __forceinline__ sparse_attention_detail::mmac::Half4 sparse_direct_lane_v_half(
     const uint32_t *values, int d) {
@@ -180,7 +190,7 @@ sparse_probability_half_proved(sparse_attention_detail::mmac::Half4 bf16_probabi
 template<class Fragment>
 __device__ __forceinline__ sparse_attention_detail::mmac::Vec8 paged_half_fragment(
     const Fragment &fragment, int lane) {
-    return sparse_half_key(fragment[0], fragment[1], lane);
+    return sparse_local_half_key(__shfl(fragment[0], lane, 64), __shfl(fragment[1], lane, 64));
 }
 
 // G8 on gfx936: decode a whole E4M3FN word before forming MMAC
