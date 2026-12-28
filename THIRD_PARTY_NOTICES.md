@@ -127,10 +127,27 @@ in the corresponding source files. Component license texts are distributed in
   2026; Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 - Upstream NOTICE: the complete fixed-reference tree contains no NOTICE file.
 
+## G8 paged QSA
+
+The gfx936 HIP implementation in `sparse_gqa_paged_g8.h` adapts two design
+ideas to Wave64, E5M2 and the local paged GQA output and fallback contracts.
+It uses no external runtime from either project.
+
+- [FlashInfer PrimsTS](https://github.com/flashinfer-ai/flashinfer/blob/7a651a1fefde573bf38eaef273a73d1f09815ef4/include/flashinfer/attention/prims_ts/q_token_kv_block_sparse_metadata.cuh)
+  provides the grouped membership approach. The local implementation builds
+  two row masks in LDS and checks duplicates and partial groups on device.
+  [Apache-2.0 license](LICENSES/FlashInfer-Apache-2.0.txt)
+- [AITER QSA](https://github.com/ROCm/aiter/tree/f90d1388b4c366cd7687bdb2931e28c69319a2d2/aiter/ops/flydsl/kernels/qsa)
+  provides the four-token K and transposed V layout and paired query approach.
+  The local implementation uses a bounded workspace and 16x16x16 MMAC.
+  [MIT license](LICENSES/AITER-MIT.txt)
+
 ## Source Inventory
 
 | Local path | Project | Repository URL | Fixed reference / commit | Upstream path / source notice | Copyright and attribution | License |
 | --- | --- | --- | --- | --- | --- | --- |
+| `csrc/flash_attn_cutlass/src/sparse/sparse_gqa_paged_g8.h` | FlashInfer | https://github.com/flashinfer-ai/flashinfer | `7a651a1fefde573bf38eaef273a73d1f09815ef4` | `include/flashinfer/attention/prims_ts/q_token_kv_block_sparse_metadata.cuh` | Copyright (c) 2026 by FlashInfer team. | Apache-2.0 |
+| `csrc/flash_attn_cutlass/src/sparse/sparse_gqa_paged_g8.h` | AITER | https://github.com/ROCm/aiter | `f90d1388b4c366cd7687bdb2931e28c69319a2d2` | `aiter/ops/flydsl/kernels/qsa/sparse_prefill_{prepare,direct_fp8,union_fp8}.py` | Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved. | MIT |
 | `flash_attn/attn_torch_function.py` | ROCm/aotriton | https://github.com/ROCm/aotriton | `00ccbf3c63278a1b863236c2384a79c327b64ba4` | `tritonsrc/attn_torch_function.py` | Copyright © 2023-2024 Advanced Micro Devices, Inc. | MIT |
 | `flash_attn/bwd_preprocess.py` | ROCm/aotriton | https://github.com/ROCm/aotriton | `00ccbf3c63278a1b863236c2384a79c327b64ba4` | `tritonsrc/bwd_preprocess.py` | Copyright © 2023-2024 Advanced Micro Devices, Inc.<br>Source credits include Tri Dao and the original FlashAttention paper, Rabe and Staats, and Adam P. Goucher for simplified vector math. | MIT |
 | `flash_attn/bwd_split_kernel.py` | ROCm/aotriton | https://github.com/ROCm/aotriton | `00ccbf3c63278a1b863236c2384a79c327b64ba4` | `tritonsrc/bwd_split_kernel.py` | Copyright © 2023-2024 Advanced Micro Devices, Inc.<br>Source credits include Tri Dao and the original FlashAttention paper, Rabe and Staats, and Adam P. Goucher for simplified vector math. | MIT |

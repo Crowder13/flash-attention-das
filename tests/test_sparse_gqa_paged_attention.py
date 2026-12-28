@@ -112,3 +112,78 @@ def test_sparse_gqa_paged_prefill_page_lookup(page, group):
     prob = ((query @ keys.transpose(-1, -2)) / 16).softmax(-1)
     torch.testing.assert_close(out[sample].float(), (prob @ values).reshape_as(out[sample]),
                                atol=0.01, rtol=0.01)
+
+
+@pytest.mark.parametrize("page,kv_heads", [(2176, 2), (2144, 1)])
+def test_sparse_gqa_paged_g8_grouped_prefill(page, kv_heads):
+    """Overlapping rows, partial quads, an odd tail and device-side rerouting."""
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires a HIP device")
+    from flash_attn import sparse_gqa_paged_attn_fp8_func
+
+    torch.manual_seed(1729)
+    rows, heads = 4097, 8 * kv_heads
+    opts = dict(device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(rows, heads, 256, **opts)
+    gate = torch.randn(rows, heads, 512, **opts)[..., :256]
+    kv = torch.randn(2, kv_heads, page, 512, **opts).to(torch.float8_e5m2)
+    k, v = kv.transpose(1, 2).chunk(2, dim=-1)
+    # Logical page 1 maps to physical page 0. Use padded metadata and out.
+    ids = torch.full((rows, 2056), -1, device="cuda", dtype=torch.int32)[:, :2051]
+    ids[:, :2048] = torch.arange(2048, device="cuda")
+    ids[1::2, :2048] += 128
+    ids[:, 2048:] = ids.new_tensor([2800, 2801, 2802])
+    ids[0, 2049] = -1
+    ids[2].fill_(-1)
+    table = ids.new_tensor([[1, 0, -1], [0, 1, -1]])[:, :2]
+    owner = ids.new_zeros(rows)
+    ks, vs = torch.tensor(0.5, device="cuda"), torch.tensor(1.25, device="cuda")
+    buf = torch.full((rows + 2, heads, 264), float("nan"), **opts)
+    out = buf[1:-1, :, :256]
+    sample = [0, 1, 2, 3, rows - 1]
+
+    def run():
+        return sparse_gqa_paged_attn_fp8_func(q, k, v, ids, table, owner,
+                                               out=out, k_scale=ks, v_scale=vs, gate=gate)
+
+    def check():
+        assert buf[0].isnan().all() and buf[-1].isnan().all() and buf[..., 256:].isnan().all()
+        assert out.isfinite().all()
+        for row in sample:
+            logical = ids[row][ids[row] >= 0].long()
+            if not logical.numel():
+                assert not out[row].count_nonzero()
+                continue
+            physical = table[owner[row].long(), logical // page].long()
+            tokens = kv.view(torch.uint8)[physical, :, logical % page].view(kv.dtype).float().transpose(0, 1)
+            keys, values = tokens.chunk(2, dim=-1)
+            query = q[row].float().reshape(kv_heads, 8, 256)
+            p = ((query @ keys.transpose(-1, -2)) * (ks / 16)).softmax(-1)
+            y = ((p @ values) * vs).reshape(heads, 256).bfloat16()
+            expected = (y.float() * gate[row].float().sigmoid()).bfloat16()
+            torch.testing.assert_close(out[row], expected, atol=0.01, rtol=0.01)
+
+    assert run() is out
+    check()
+    original = out.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    # A duplicate contributes twice. Request ownership and device scales
+    # may also change between replays without changing any tensor address.
+    saved = ids[0].clone()
+    ids[0, :2048] = ids[0, :4].clone().repeat(512)
+    vs.fill_(0.75)
+    out.fill_(float("nan"))
+    graph.replay()
+    check()
+    ids[0].copy_(saved)
+    owner[1] = 1
+    out.fill_(float("nan"))
+    graph.replay()
+    check()
+    owner[1] = 0
+    vs.fill_(1.25)
+    out.fill_(float("nan"))
+    graph.replay()
+    assert torch.equal(out, original)
