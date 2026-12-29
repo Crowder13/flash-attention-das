@@ -1,7 +1,14 @@
 """FlashAttention size and gradient regressions, including head_dim=48.
 
-Run with pytest -q tests/test_fa_size_gradient_regressions.py. Long square and large-batch
-cases check selected output rows and full gradients with sparse dOut.
+Run with pytest -q tests/test_fa_size_gradient_regressions.py. The low-D subset
+can be selected with ``-k head_dim_boundary``. Long square and large-batch cases
+check selected output rows and full gradients with sparse dOut.
+
+The boundary matrix near the minimum public head dimension is kept separate from
+the long-size matrix below. It covers ``D=(1, 7, 8, 9, 15, 16)`` for dense,
+varlen, QKV-packed, and GQA/MQA training in both FP16 and BF16. Non-multiple-of-8
+dimensions exercise the wrapper's padding or rounded-block path, while D=8 is
+the first 8-aligned boundary case.
 """
 
 import math
@@ -301,6 +308,150 @@ def test_packed_forms(packed, varlen, causal, dtype):
         _check_pair(name, got, ref, failures, 5e-2)
     assert not failures, (
         f"packed={packed} varlen={varlen} causal={causal} dtype={dtype} failures={failures}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Low-dimensional public-API boundary regression.
+# These cases intentionally stay short. They are separate from _size_cases()
+# so that adding the legal/padded lower boundary does not multiply every long,
+# large-batch, and cross-attention case by six extra head dimensions.
+# ---------------------------------------------------------------------------
+_HEAD_DIM_BOUNDARIES = (1, 7, 8, 9, 15, 16)
+_BOUNDARY_HEAD_PAIRS = ((4, 4), (4, 2), (4, 1))  # MHA, GQA, MQA
+_BOUNDARY_DENSE_SHAPE = (1, 17, 33)
+_BOUNDARY_VARLEN_Q = (7, 15)
+_BOUNDARY_VARLEN_K = (9, 17)
+
+
+def _assert_boundary_result(tag, out, grads, ref_out, ref_grads, dtype, head_dim, causal):
+    failures = []
+    errors = {}
+    errors["out"] = _check_pair(
+        "out", out, ref_out, failures, 8e-2, check_nonzero=False
+    )
+    for name, got, expected in zip(("dQ", "dK", "dV"), grads, ref_grads):
+        errors[name] = _check_pair(name, got, expected, failures, 1.5e-1)
+    assert not failures, (
+        f"{tag} dtype={dtype} d={head_dim} causal={causal} "
+        f"errors={errors} failures={failures}"
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("causal", [False, True], ids=["noncausal", "causal"])
+@pytest.mark.parametrize("hq,hk", _BOUNDARY_HEAD_PAIRS,
+                         ids=["mha", "gqa", "mqa"])
+@pytest.mark.parametrize("head_dim", _HEAD_DIM_BOUNDARIES,
+                         ids=lambda d: f"d{d}")
+def test_head_dim_boundary_dense_training(head_dim, hq, hk, causal, dtype):
+    """Check dense FP16/BF16 forward and dQ/dK/dV at the low-D boundary."""
+    from flash_attn import flash_attn_func
+
+    b, sq, sk = _BOUNDARY_DENSE_SHAPE
+    seed = 72000 + head_dim * 101 + hq * 17 + hk * 7 + int(causal)
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+
+    q0 = torch.randn(b, sq, hq, head_dim, device="cuda", dtype=dtype, generator=gen)
+    k0 = torch.randn(b, sk, hk, head_dim, device="cuda", dtype=dtype, generator=gen)
+    v0 = torch.randn(b, sk, hk, head_dim, device="cuda", dtype=dtype, generator=gen)
+    q, k, v = (x.detach().requires_grad_() for x in (q0, k0, v0))
+    out = flash_attn_func(q, k, v, dropout_p=0.0, causal=causal)
+    grad_out = torch.randn(out.shape, device="cuda", dtype=dtype, generator=gen)
+    grads = torch.autograd.grad(out, (q, k, v), grad_out)
+    ref_out, ref_grads = _reference_grads(q0, k0, v0, grad_out, causal=causal)
+
+    assert torch.equal(q.detach(), q0)
+    assert torch.equal(k.detach(), k0)
+    assert torch.equal(v.detach(), v0)
+    _assert_boundary_result(
+        "dense", out, grads, ref_out, ref_grads, dtype, head_dim, causal
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("causal", [False, True], ids=["noncausal", "causal"])
+@pytest.mark.parametrize("hq,hk", _BOUNDARY_HEAD_PAIRS,
+                         ids=["mha", "gqa", "mqa"])
+@pytest.mark.parametrize("head_dim", _HEAD_DIM_BOUNDARIES,
+                         ids=lambda d: f"d{d}")
+def test_head_dim_boundary_varlen_training(head_dim, hq, hk, causal, dtype):
+    """Check separate-Q/K/V varlen training at the low-D boundary."""
+    failures, errors = run_varlen_case(
+        dtype,
+        causal,
+        head_dim,
+        Hq=hq,
+        Hkv=hk,
+        q_lengths=_BOUNDARY_VARLEN_Q,
+        k_lengths=_BOUNDARY_VARLEN_K,
+        seed=73000 + head_dim * 101 + hq * 17 + hk * 7 + int(causal),
+        tol=1.5e-1,
+    )
+    assert not failures, (
+        f"varlen-boundary dtype={dtype} d={head_dim} hq={hq} hk={hk} "
+        f"causal={causal} errors={errors} failures={failures}"
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("causal", [False, True], ids=["noncausal", "causal"])
+@pytest.mark.parametrize("varlen", [False, True], ids=["dense", "varlen"])
+@pytest.mark.parametrize("head_dim", _HEAD_DIM_BOUNDARIES,
+                         ids=lambda d: f"d{d}")
+def test_head_dim_boundary_qkvpacked_training(head_dim, varlen, causal, dtype):
+    """Check dense and varlen QKV-packed FP16/BF16 training at low D."""
+    from flash_attn import flash_attn_qkvpacked_func, flash_attn_varlen_qkvpacked_func
+
+    h = 4
+    seed = 74000 + head_dim * 101 + int(varlen) * 17 + int(causal)
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    if varlen:
+        lengths = _BOUNDARY_VARLEN_Q
+        total = sum(lengths)
+        q0 = torch.randn(total, h, head_dim, device="cuda", dtype=dtype, generator=gen)
+        k0 = torch.randn(q0.shape, device="cuda", dtype=dtype, generator=gen)
+        v0 = torch.randn(q0.shape, device="cuda", dtype=dtype, generator=gen)
+        qkv0 = torch.stack((q0, k0, v0), dim=1)
+        qkv = qkv0.detach().requires_grad_()
+        cu = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()],
+                          device="cuda", dtype=torch.int32)
+        out = flash_attn_varlen_qkvpacked_func(
+            qkv, cu, max(lengths), dropout_p=0.0, causal=causal
+        )
+        grad_out = torch.randn(out.shape, device="cuda", dtype=dtype, generator=gen)
+        (dqkv,) = torch.autograd.grad(out, (qkv,), grad_out)
+        ref_out, ref_grads = _reference_varlen_grads(
+            q0, k0, v0, grad_out, lengths, lengths, causal=causal
+        )
+        ref_grad = torch.stack(ref_grads, dim=1)
+        tag = "varlen-qkvpacked"
+    else:
+        b, s = 1, 17
+        q0 = torch.randn(b, s, h, head_dim, device="cuda", dtype=dtype, generator=gen)
+        k0 = torch.randn(q0.shape, device="cuda", dtype=dtype, generator=gen)
+        v0 = torch.randn(q0.shape, device="cuda", dtype=dtype, generator=gen)
+        qkv0 = torch.stack((q0, k0, v0), dim=2)
+        qkv = qkv0.detach().requires_grad_()
+        out = flash_attn_qkvpacked_func(
+            qkv, dropout_p=0.0, causal=causal
+        )
+        grad_out = torch.randn(out.shape, device="cuda", dtype=dtype, generator=gen)
+        (dqkv,) = torch.autograd.grad(out, (qkv,), grad_out)
+        ref_out, ref_grads = _reference_grads(q0, k0, v0, grad_out, causal=causal)
+        ref_grad = torch.stack(ref_grads, dim=2)
+        tag = "dense-qkvpacked"
+
+    assert torch.equal(qkv.detach(), qkv0)
+    _assert_boundary_result(
+        tag,
+        out,
+        tuple(dqkv[:, :, i] for i in range(3)),
+        ref_out,
+        tuple(ref_grad[:, :, i] for i in range(3)),
+        dtype,
+        head_dim,
+        causal,
     )
 
 

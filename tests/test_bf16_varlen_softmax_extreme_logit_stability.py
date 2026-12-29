@@ -57,7 +57,12 @@ def probe(label, key, device, torch, attention, seq_len=SEQ_LEN, head_dim=HEAD_D
 
     # B=H=1. Ignore any implementation-specific padding after the valid queries.
     lse = lse.reshape(-1)[:seq_len]
-    peak = key * scale
+    # The input is BF16.  Use the value actually stored in the tensor rather
+    # than the pre-conversion Python integer.  Around the fixed-shift boundary
+    # (about 88) values such as 994 round to 992 in BF16, and comparing against
+    # the unrounded value would report a false LSE failure.
+    actual_key = float(k[0, 0, 0].item())
+    peak = actual_key * scale
     expected_lse = peak + math.log1p((seq_len - 1) * math.exp(-peak))
 
     o_nan = output.isnan().sum().item()
@@ -139,6 +144,31 @@ SIZE_SEQ_LENS = (
 SIZE_HEAD_DIMS = (16, 32, 40, 48, 56, 59, 64, 72, 80, 96, 111, 112, 128, 160, 192, 224, 240, 256)
 SIZE_SHORT_SEQ_LENS = (63, 64, 65, 127, 128, 129, 511, 512, 513, 1024)
 SIZE_KEYS = (0, 1, 64, 384, 768, 1536, 3072)
+
+
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("seq_len", [8191, 8192, 8193, 19418])
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_bf16_varlen_softmax_fixed_shift_threshold(head_dim, seq_len, delta):
+    """Check both sides of the BF16 fixed-shift score threshold.
+
+    The threshold is approximately 88 in scaled-logit space.  Testing the
+    neighbouring representable keys catches host/device guard mismatches and
+    stale workspace flags without relying on one allocator history.
+    """
+    torch, attention = _cuda_varlen()
+    device = torch.device("cuda:0")
+    key = int(round(88.0 * math.sqrt(head_dim))) + delta
+    with torch.no_grad():
+        assert probe(
+            f"threshold d={head_dim} s={seq_len} k={key}",
+            key,
+            device,
+            torch,
+            attention,
+            seq_len=seq_len,
+            head_dim=head_dim,
+        )
 
 
 def _cuda_varlen():
