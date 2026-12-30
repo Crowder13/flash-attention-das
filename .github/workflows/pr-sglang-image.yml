@@ -5,10 +5,9 @@ name: PR SGLang Image
 # Build the PR's FlashAttention wheel, overlay it onto the latest mainline HCU
 # SGLang image, and push the resulting PR image to Harbor.
 #
-# Same-repository PRs targeting main run automatically, like FlashAttention CI.
-# Fork PRs require a maintainer with write access to add `run-hygon-ci`; the
-# workflow definition then comes from main and the authorized merge commit is
-# checked out explicitly.
+# Every PR requires a maintainer with write access to add `run-hygon-ci`.
+# The workflow definition comes from main (pull_request_target), and the
+# authorized merge commit is checked out explicitly.
 #
 # Trust boundary: build-wheel runs PR code with a read-only token and no
 # secrets. publish-image holds Harbor credentials, but never checks out PR
@@ -16,9 +15,6 @@ name: PR SGLang Image
 # below, so PR-controlled files cannot access the registry credentials.
 
 on:
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
   pull_request_target:
     branches: [main]
     types: [labeled]
@@ -28,9 +24,8 @@ permissions:
   pull-requests: read
 
 concurrency:
-  # Unrelated labels must not cancel an approved fork run. A newer push in the
-  # same event lane supersedes an older image build.
-  group: flashattn-sglang-image-${{ github.event.pull_request.number }}-${{ github.event_name == 'pull_request_target' && github.event.label.name || github.event_name }}
+  # Unrelated labels use different groups and must not cancel an approved run.
+  group: flashattn-sglang-image-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
   cancel-in-progress: true
 
 env:
@@ -43,12 +38,8 @@ jobs:
   authorize:
     name: Authorize image build
     if: >
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.head.repo.full_name == github.repository &&
-       github.event.pull_request.draft == false) ||
-      (github.event_name == 'pull_request_target' &&
-       github.event.pull_request.head.repo.full_name != github.repository &&
-       github.event.label.name == 'run-hygon-ci')
+      github.event_name == 'pull_request_target' &&
+      github.event.label.name == 'run-hygon-ci'
     uses: ./.github/workflows/pr-authorize.yml
 
   build-wheel:
