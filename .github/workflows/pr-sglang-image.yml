@@ -31,7 +31,7 @@ concurrency:
 env:
   # SGLang 1.0.0 latest HCU image (DTK 26.10 / Python 3.12 / Torch 2.13.0).
   SGLANG_IMAGE: ${{ vars.HARBOR_SITE }}/hcu/base_env/sglang:1.0.0-latest
-  PR_IMAGE_REPOSITORY: ${{ vars.HARBOR_SITE }}/hcu/base_env/sglang
+  PR_IMAGE_REPOSITORY: ${{ vars.HARBOR_SITE }}/hcu/pr_test_env/flash-attn
 
 jobs:
   authorize:
