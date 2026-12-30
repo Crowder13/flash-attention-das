@@ -6,17 +6,17 @@ name: PR SGLang Image
 # SGLang image, and push the resulting PR image to Harbor.
 #
 # Every PR requires a maintainer with write access to add `run-hygon-ci`.
-# The workflow definition comes from main (pull_request_target), and the
+# The workflow definition comes from the target branch (pull_request_target), and the
 # authorized merge commit is checked out explicitly.
 #
 # Trust boundary: build-wheel runs PR code with a read-only token and no
 # secrets. publish-image holds Harbor credentials and checks out only the
-# trusted Dockerfile from main; it consumes the wheel artifact and never
+# trusted Dockerfile from the target branch; it consumes the wheel artifact and never
 # executes PR-controlled files with the registry credentials.
 
 on:
   pull_request_target:
-    branches: [main]
+    branches: [main, dev]
     types: [labeled]
 
 permissions:
