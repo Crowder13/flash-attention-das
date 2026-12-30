@@ -1,0 +1,303 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: BSD-3-Clause
+name: PR SGLang Image
+
+# Build the PR's FlashAttention wheel, overlay it onto the latest mainline HCU
+# SGLang image, and push the resulting PR image to Harbor.
+#
+# Same-repository PRs targeting main run automatically, like FlashAttention CI.
+# Fork PRs require a maintainer with write access to add `run-hygon-ci`; the
+# workflow definition then comes from main and the authorized merge commit is
+# checked out explicitly.
+#
+# Trust boundary: build-wheel runs PR code with a read-only token and no
+# secrets. publish-image holds Harbor credentials, but never checks out PR
+# code: it consumes only the wheel artifact and uses the Dockerfile embedded
+# below, so PR-controlled files cannot access the registry credentials.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_target:
+    branches: [main]
+    types: [labeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  # Unrelated labels must not cancel an approved fork run. A newer push in the
+  # same event lane supersedes an older image build.
+  group: flashattn-sglang-image-${{ github.event.pull_request.number }}-${{ github.event_name == 'pull_request_target' && github.event.label.name || github.event_name }}
+  cancel-in-progress: true
+
+env:
+  # Latest mainline HCU SGLang image (DTK 26.10 / Python 3.12 / Torch 2.13.0).
+  # Override with repository variables if the SGLang image line changes.
+  SGLANG_IMAGE: ${{ vars.FLASHATTN_SGLANG_IMAGE || format('{0}/hcu/base_env/sglang:1.0.1.dev0-latest', vars.HARBOR_SITE) }}
+  PR_IMAGE_REPOSITORY: ${{ vars.FLASHATTN_SGLANG_PR_IMAGE_REPOSITORY || format('{0}/hcu/base_env/sglang', vars.HARBOR_SITE) }}
+
+jobs:
+  authorize:
+    name: Authorize image build
+    if: >
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.draft == false) ||
+      (github.event_name == 'pull_request_target' &&
+       github.event.pull_request.head.repo.full_name != github.repository &&
+       github.event.label.name == 'run-hygon-ci')
+    runs-on: hygon-cpu
+    timeout-minutes: 20
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: Check out trusted base for fork merge resolution
+        if: github.event_name == 'pull_request_target'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Authorize and resolve the source commit
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL_ACTOR: ${{ github.event.sender.login }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          APPROVED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          sha="${GITHUB_SHA}"
+          if [[ "${GITHUB_EVENT_NAME}" == pull_request_target ]]; then
+            permission="$(curl -fsS --retry 3 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/collaborators/${LABEL_ACTOR}/permission" \
+              | sed -n 's/.*"permission"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p')"
+            case "${permission}" in
+              admin|write) ;;
+              *) echo "::error::run-hygon-ci must be applied by someone with repository write access."; exit 1 ;;
+            esac
+
+            # Read the merge object without checking out fork code on the CPU runner.
+            git fetch --no-tags --depth=1 origin "refs/pull/${PR_NUMBER}/merge"
+            sha="$(git rev-parse FETCH_HEAD)"
+            head="$(git cat-file -p "${sha}" | awk '/^$/ { body=1 } !body && /^parent / && ++parents == 2 { print $2 }')"
+            if [[ "${head}" != "${APPROVED_HEAD}" ]]; then
+              echo "::error::The PR head changed after labeling. Review the new head and apply run-hygon-ci again."
+              exit 1
+            fi
+          fi
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+
+  build-wheel:
+    name: Build FA wheel (DTK 26.10 / Python 3.12 / Torch 2.13.0)
+    needs: authorize
+    runs-on: hygon-build
+    timeout-minutes: 360
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-rockylinux8.6-py3.12
+      options: --volume /opt/hyhal:/opt/hyhal:ro
+    env:
+      # Keep these in lockstep with SGLANG_IMAGE above.
+      DTK_VERSION: '26.10'
+      PY_VERSION: '3.12'
+      TORCH_VERSION: '2.13.0'
+      PYPI_URL: ${{ vars.PYPI_URL }}
+      AICC_BASE_URL: ${{ vars.AICC_BASE_URL }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.authorize.outputs.source_sha }}
+          persist-credentials: false
+
+      - name: Mark workspace safe for git
+        shell: bash
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Prepare DTK and Python environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${DTK_VERSION:?}" "${TORCH_VERSION:?}" "${PY_VERSION:?}" "${PYPI_URL:?}" "${AICC_BASE_URL:?}"
+
+          python_version="$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+          if [[ "${python_version}" != "${PY_VERSION}" ]]; then
+            echo "::error::Expected Python ${PY_VERSION}, found ${python_version}."
+            exit 1
+          fi
+          PIP_TRUSTED_HOST="$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["PYPI_URL"]).hostname or "")')"
+          : "${PIP_TRUSTED_HOST:?PYPI_URL must include the package server hostname}"
+          DTK_PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk${DTK_VERSION//./}/+simple/"
+
+          pip_install() {
+            python -m pip install --no-cache-dir -i "${DTK_PIP_INDEX_URL}" \
+              --trusted-host "${PIP_TRUSTED_HOST}" "$@"
+          }
+
+          pip_install "torch==${TORCH_VERSION}" triton
+          pip_install --no-deps vllm
+
+          installer="$(mktemp)"
+          trap 'rm -f -- "${installer}"' EXIT
+          curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused \
+            "${AICC_BASE_URL%/}/hcu_llvm_installer.sh" -o "${installer}"
+          bash "${installer}"
+          source /opt/dtk/env.sh
+
+          python -c 'import torch; assert torch.version.hip, "expected a HIP build"; print("torch", torch.__version__, "hip", torch.version.hip)'
+
+      - name: Build manylinux wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /opt/dtk/env.sh
+          bash ci_script/build_wheel_and_manylinux.sh
+          python ci_script/check_hg_wheel.py --wheel dist/*manylinux*.whl --expected-mode split
+
+          actual_sha="$(git rev-parse HEAD)"
+          expected_sha="${{ needs.authorize.outputs.source_sha }}"
+          if [[ "${actual_sha}" != "${expected_sha}" ]]; then
+            echo "::error::Checked-out source ${actual_sha} does not match the authorized source ${expected_sha}."
+            exit 1
+          fi
+          python - "${actual_sha:0:7}" <<'PY'
+          import glob
+          import sys
+          import zipfile
+
+          wheel, = glob.glob("dist/*manylinux*.whl")
+          with zipfile.ZipFile(wheel) as archive:
+              version_text = archive.read("flash_attn/version.py").decode()
+          expected = f"git_hash = '{sys.argv[1]}'"
+          if expected not in version_text.splitlines():
+              raise SystemExit(f"wheel {wheel} does not record the authorized source {sys.argv[1]}")
+          print(f"{wheel} records source {sys.argv[1]}")
+          PY
+          printf '%s\n' "${actual_sha}" > dist/ci-source-sha
+
+      - name: Upload FA wheel
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: flashattn-sglang-wheel
+          path: |
+            dist/*manylinux*.whl
+            dist/ci-source-sha
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  publish-image:
+    name: Overlay FA into SGLang image
+    needs: [authorize, build-wheel]
+    runs-on: hygon-image-build
+    timeout-minutes: 360
+    env:
+      REGISTRY: ${{ vars.HARBOR_SITE }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      SOURCE_SHA: ${{ needs.authorize.outputs.source_sha }}
+      DOCKER_CONFIG: ${{ runner.temp }}/docker-config-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Download FA wheel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: flashattn-sglang-wheel
+          path: context
+
+      - name: Build and push image
+        shell: bash
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${REGISTRY:?}" "${SGLANG_IMAGE:?}" "${PR_IMAGE_REPOSITORY:?}"
+          : "${PR_NUMBER:?}" "${SOURCE_SHA:?}" "${HARBOR_USERNAME:?}" "${HARBOR_PASSWORD:?}"
+          [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]
+          [[ "${SOURCE_SHA}" =~ ^[0-9a-f]{40}$ ]]
+          [[ "${SGLANG_IMAGE}" == "${REGISTRY}/"* ]]
+          [[ "${PR_IMAGE_REPOSITORY}" == "${REGISTRY}/"* ]]
+
+          artifact_sha="$(cat context/ci-source-sha)"
+          if [[ "${artifact_sha}" != "${SOURCE_SHA}" ]]; then
+            echo "::error::The wheel artifact came from ${artifact_sha}, expected ${SOURCE_SHA}."
+            exit 1
+          fi
+          shopt -s nullglob
+          wheels=(context/*.whl)
+          if [[ "${#wheels[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one FA wheel in the image build context, found ${#wheels[@]}."
+            exit 1
+          fi
+
+          # Workflow-owned Dockerfile: only the already-built wheel is copied in.
+          cat > context/Dockerfile <<'DOCKERFILE'
+          ARG BASE_IMAGE
+          FROM ${BASE_IMAGE}
+
+          ARG SOURCE_SHA
+          ARG PR_NUMBER
+
+          LABEL org.opencontainers.image.source="https://github.com/HYGON-AI/flash-attention-das" \
+                org.opencontainers.image.revision="${SOURCE_SHA}" \
+                com.hygon.flash-attention.pr="${PR_NUMBER}"
+
+          COPY *.whl /tmp/flash-attn-pr/
+
+          RUN set -eux; \
+              python3 -m pip uninstall -y flash_attn; \
+              python3 -m pip install --no-index --no-deps --force-reinstall --no-cache-dir /tmp/flash-attn-pr/*.whl; \
+              rm -rf /tmp/flash-attn-pr
+          DOCKERFILE
+
+          mkdir -p "${DOCKER_CONFIG}"
+          chmod 700 "${DOCKER_CONFIG}"
+          printf '%s' "${HARBOR_PASSWORD}" | docker login "${REGISTRY}" \
+            --username "${HARBOR_USERNAME}" --password-stdin
+
+          docker pull "${SGLANG_IMAGE}"
+          BASE_DIGEST="$(docker image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}' "${SGLANG_IMAGE}")"
+          RESULT_IMAGE="${PR_IMAGE_REPOSITORY}:fa-pr-${PR_NUMBER}-${SOURCE_SHA:0:12}"
+          echo "RESULT_IMAGE=${RESULT_IMAGE}" >> "${GITHUB_ENV}"
+
+          docker build \
+            --build-arg "BASE_IMAGE=${SGLANG_IMAGE}" \
+            --build-arg "SOURCE_SHA=${SOURCE_SHA}" \
+            --build-arg "PR_NUMBER=${PR_NUMBER}" \
+            -t "${RESULT_IMAGE}" \
+            context
+          docker push "${RESULT_IMAGE}"
+
+          printf '%s\n' "${RESULT_IMAGE}" > image-ref.txt
+          {
+            echo "### SGLang FlashAttention PR image"
+            echo ""
+            echo "- PR: #${PR_NUMBER}"
+            echo "- FA source commit: \`${SOURCE_SHA}\`"
+            echo "- Base image: \`${SGLANG_IMAGE}\`"
+            echo "- Base digest: \`${BASE_DIGEST}\`"
+            echo "- Pushed image: \`${RESULT_IMAGE}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload image reference
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: flashattn-sglang-image-ref
+          path: image-ref.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Clean up local image and registry credentials
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          if [[ -n "${RESULT_IMAGE:-}" ]]; then docker image rm -f "${RESULT_IMAGE}" >/dev/null 2>&1; fi
+          if [[ -n "${DOCKER_CONFIG:-}" ]]; then rm -rf -- "${DOCKER_CONFIG}"; fi
+          rm -rf -- context
