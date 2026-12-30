@@ -44,76 +44,13 @@ jobs:
   build-wheel:
     name: Build FA wheel (DTK 26.10 / Python 3.12 / Torch 2.13.0)
     needs: authorize
-    runs-on: hygon-build
-    timeout-minutes: 360
-    container:
-      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-rockylinux8.6-py3.12
-      options: --volume /opt/hyhal:/opt/hyhal:ro
-    env:
-      # Keep these in lockstep with SGLANG_IMAGE above.
-      DTK_VERSION: '26.10'
-      PY_VERSION: '3.12'
-      TORCH_VERSION: '2.13.0'
-      PYPI_URL: ${{ vars.PYPI_URL }}
-      AICC_BASE_URL: ${{ vars.AICC_BASE_URL }}
-    steps:
-      - name: Check out source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ needs.authorize.outputs.source_sha }}
-          persist-credentials: false
-
-      - name: Mark workspace safe for git
-        shell: bash
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-      - name: Install Torch and AICC
-        shell: bash
-        run: |
-          set -euo pipefail
-          : "${DTK_VERSION:?}" "${TORCH_VERSION:?}" "${PY_VERSION:?}" "${PYPI_URL:?}" "${AICC_BASE_URL:?}"
-
-          python_version="$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
-          if [[ "${python_version}" != "${PY_VERSION}" ]]; then
-            echo "::error::Expected Python ${PY_VERSION}, found ${python_version}."
-            exit 1
-          fi
-          PIP_TRUSTED_HOST="$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["PYPI_URL"]).hostname or "")')"
-          : "${PIP_TRUSTED_HOST:?PYPI_URL must include the package server hostname}"
-          DTK_PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk${DTK_VERSION//./}/+simple/"
-
-          pip_install() {
-            python -m pip install --no-cache-dir -i "${DTK_PIP_INDEX_URL}" \
-              --trusted-host "${PIP_TRUSTED_HOST}" "$@"
-          }
-
-          pip_install "torch==${TORCH_VERSION}"
-
-          installer="$(mktemp)"
-          trap 'rm -f -- "${installer}"' EXIT
-          curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused \
-            "${AICC_BASE_URL%/}/hcu_llvm_installer.sh" -o "${installer}"
-          bash "${installer}"
-          source /opt/dtk/env.sh
-
-          python -c 'import torch; assert torch.version.hip, "expected a HIP build"; print("torch", torch.__version__, "hip", torch.version.hip)'
-
-      - name: Build manylinux wheel
-        shell: bash
-        run: |
-          set -euo pipefail
-          source /opt/dtk/env.sh
-          bash ci_script/build_wheel_and_manylinux.sh
-          python ci_script/check_hg_wheel.py --wheel dist/*manylinux*.whl --expected-mode split
-
-      - name: Upload FA wheel
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: flashattn-sglang-wheel
-          path: dist/*manylinux*.whl
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 3
+    uses: ./.github/workflows/build-wheel.yml
+    with:
+      source_sha: ${{ needs.authorize.outputs.source_sha }}
+      dtk_version: '26.10'
+      python_version: '3.12'
+      torch_version: '2.13.0'
+      artifact_name: flashattn-sglang-wheel
 
   publish-image:
     name: Overlay FA into SGLang image
