@@ -143,13 +143,11 @@ jobs:
         env:
           HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
           HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
-          DOCKER_CONFIG: ${{ runner.temp }}/docker-config-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
           : "${REGISTRY:?}" "${SGLANG_IMAGE:?}" "${PR_IMAGE_REPOSITORY:?}"
           : "${PR_NUMBER:?}" "${SOURCE_SHA:?}" "${HARBOR_USERNAME:?}" "${HARBOR_PASSWORD:?}"
 
-          mkdir -p "${DOCKER_CONFIG}"
           printf '%s' "${HARBOR_PASSWORD}" | docker login "${REGISTRY}" \
             --username "${HARBOR_USERNAME}" --password-stdin
 
@@ -176,13 +174,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Clean up local image and registry credentials
+      - name: Clean up local image and log out of registry
         if: always()
         shell: bash
-        env:
-          DOCKER_CONFIG: ${{ runner.temp }}/docker-config-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set +e
           if [[ -n "${RESULT_IMAGE:-}" ]]; then docker image rm -f "${RESULT_IMAGE}" >/dev/null 2>&1; fi
-          if [[ -n "${DOCKER_CONFIG:-}" ]]; then rm -rf -- "${DOCKER_CONFIG}"; fi
+          docker logout "${REGISTRY}" || true
           rm -rf -- context
