@@ -29,10 +29,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Latest mainline HCU SGLang image (DTK 26.10 / Python 3.12 / Torch 2.13.0).
-  # Override with repository variables if the SGLang image line changes.
-  SGLANG_IMAGE: ${{ vars.FLASHATTN_SGLANG_IMAGE || format('{0}/hcu/base_env/sglang:1.0.1.dev0-latest', vars.HARBOR_SITE) }}
-  PR_IMAGE_REPOSITORY: ${{ vars.FLASHATTN_SGLANG_PR_IMAGE_REPOSITORY || format('{0}/hcu/base_env/sglang', vars.HARBOR_SITE) }}
+  # SGLang 1.0.0 latest HCU image (DTK 26.10 / Python 3.12 / Torch 2.13.0).
+  SGLANG_IMAGE: ${{ vars.HARBOR_SITE }}/hcu/base_env/sglang:1.0.0-latest
+  PR_IMAGE_REPOSITORY: ${{ vars.HARBOR_SITE }}/hcu/base_env/sglang
 
 jobs:
   authorize:
