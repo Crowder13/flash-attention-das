@@ -155,7 +155,7 @@ jobs:
           RESULT_IMAGE="${PR_IMAGE_REPOSITORY}:fa-pr-${PR_NUMBER}-${SOURCE_SHA:0:12}"
           echo "RESULT_IMAGE=${RESULT_IMAGE}" >> "${GITHUB_ENV}"
 
-          cp docker/Dockerfile.sglang-fa context/Dockerfile
+          cp docker/Dockerfile.fa context/Dockerfile
           docker build -f context/Dockerfile \
             --build-arg "BASE_IMAGE=${SGLANG_IMAGE}" \
             -t "${RESULT_IMAGE}" \
