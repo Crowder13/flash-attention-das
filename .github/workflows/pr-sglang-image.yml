@@ -124,7 +124,6 @@ jobs:
       REGISTRY: ${{ vars.HARBOR_SITE }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
       SOURCE_SHA: ${{ needs.authorize.outputs.source_sha }}
-      DOCKER_CONFIG: ${{ runner.temp }}/docker-config-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Check out trusted image definition
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -144,6 +143,7 @@ jobs:
         env:
           HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
           HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-config-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
           : "${REGISTRY:?}" "${SGLANG_IMAGE:?}" "${PR_IMAGE_REPOSITORY:?}"
@@ -179,6 +179,8 @@ jobs:
       - name: Clean up local image and registry credentials
         if: always()
         shell: bash
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-config-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set +e
           if [[ -n "${RESULT_IMAGE:-}" ]]; then docker image rm -f "${RESULT_IMAGE}" >/dev/null 2>&1; fi
