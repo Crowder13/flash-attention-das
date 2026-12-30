@@ -10,9 +10,9 @@ name: PR SGLang Image
 # authorized merge commit is checked out explicitly.
 #
 # Trust boundary: build-wheel runs PR code with a read-only token and no
-# secrets. publish-image holds Harbor credentials, but never checks out PR
-# code: it consumes only the wheel artifact and uses the Dockerfile embedded
-# below, so PR-controlled files cannot access the registry credentials.
+# secrets. publish-image holds Harbor credentials and checks out only the
+# trusted Dockerfile from main; it consumes the wheel artifact and never
+# executes PR-controlled files with the registry credentials.
 
 on:
   pull_request_target:
@@ -127,6 +127,13 @@ jobs:
       SOURCE_SHA: ${{ needs.authorize.outputs.source_sha }}
       DOCKER_CONFIG: ${{ runner.temp }}/docker-config-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
+      - name: Check out trusted image definition
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: docker
+          persist-credentials: false
+
       - name: Download FA wheel
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -142,66 +149,24 @@ jobs:
           set -euo pipefail
           : "${REGISTRY:?}" "${SGLANG_IMAGE:?}" "${PR_IMAGE_REPOSITORY:?}"
           : "${PR_NUMBER:?}" "${SOURCE_SHA:?}" "${HARBOR_USERNAME:?}" "${HARBOR_PASSWORD:?}"
-          [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]
-          [[ "${SOURCE_SHA}" =~ ^[0-9a-f]{40}$ ]]
-          [[ "${SGLANG_IMAGE}" == "${REGISTRY}/"* ]]
-          [[ "${PR_IMAGE_REPOSITORY}" == "${REGISTRY}/"* ]]
-
-          shopt -s nullglob
-          wheels=(context/*.whl)
-          if [[ "${#wheels[@]}" -ne 1 ]]; then
-            echo "::error::Expected exactly one FA wheel in the image build context, found ${#wheels[@]}."
-            exit 1
-          fi
-
-          # Workflow-owned Dockerfile: only the already-built wheel is copied in.
-          cat > context/Dockerfile <<'DOCKERFILE'
-          ARG BASE_IMAGE
-          FROM ${BASE_IMAGE}
-
-          ARG SOURCE_SHA
-          ARG PR_NUMBER
-
-          LABEL org.opencontainers.image.source="https://github.com/HYGON-AI/flash-attention-das" \
-                org.opencontainers.image.revision="${SOURCE_SHA}" \
-                com.hygon.flash-attention.pr="${PR_NUMBER}"
-
-          COPY *.whl /tmp/flash-attn-pr/
-
-          RUN set -eux; \
-              python3 -m pip uninstall -y flash_attn; \
-              python3 -m pip install --no-index --no-deps --force-reinstall --no-cache-dir /tmp/flash-attn-pr/*.whl; \
-              rm -rf /tmp/flash-attn-pr
-          DOCKERFILE
 
           mkdir -p "${DOCKER_CONFIG}"
-          chmod 700 "${DOCKER_CONFIG}"
           printf '%s' "${HARBOR_PASSWORD}" | docker login "${REGISTRY}" \
             --username "${HARBOR_USERNAME}" --password-stdin
 
           docker pull "${SGLANG_IMAGE}"
-          BASE_DIGEST="$(docker image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}' "${SGLANG_IMAGE}")"
           RESULT_IMAGE="${PR_IMAGE_REPOSITORY}:fa-pr-${PR_NUMBER}-${SOURCE_SHA:0:12}"
           echo "RESULT_IMAGE=${RESULT_IMAGE}" >> "${GITHUB_ENV}"
 
-          docker build \
+          cp docker/Dockerfile.sglang-fa context/Dockerfile
+          docker build -f context/Dockerfile \
             --build-arg "BASE_IMAGE=${SGLANG_IMAGE}" \
-            --build-arg "SOURCE_SHA=${SOURCE_SHA}" \
-            --build-arg "PR_NUMBER=${PR_NUMBER}" \
             -t "${RESULT_IMAGE}" \
             context
           docker push "${RESULT_IMAGE}"
 
           printf '%s\n' "${RESULT_IMAGE}" > image-ref.txt
-          {
-            echo "### SGLang FlashAttention PR image"
-            echo ""
-            echo "- PR: #${PR_NUMBER}"
-            echo "- FA source commit: \`${SOURCE_SHA}\`"
-            echo "- Base image: \`${SGLANG_IMAGE}\`"
-            echo "- Base digest: \`${BASE_DIGEST}\`"
-            echo "- Pushed image: \`${RESULT_IMAGE}\`"
-          } >> "${GITHUB_STEP_SUMMARY}"
+          echo "Pushed \`${RESULT_IMAGE}\`" >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload image reference
         if: success()
