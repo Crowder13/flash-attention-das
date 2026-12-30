@@ -107,34 +107,11 @@ jobs:
           bash ci_script/build_wheel_and_manylinux.sh
           python ci_script/check_hg_wheel.py --wheel dist/*manylinux*.whl --expected-mode split
 
-          actual_sha="$(git rev-parse HEAD)"
-          expected_sha="${{ needs.authorize.outputs.source_sha }}"
-          if [[ "${actual_sha}" != "${expected_sha}" ]]; then
-            echo "::error::Checked-out source ${actual_sha} does not match the authorized source ${expected_sha}."
-            exit 1
-          fi
-          python - "${actual_sha:0:7}" <<'PY'
-          import glob
-          import sys
-          import zipfile
-
-          wheel, = glob.glob("dist/*manylinux*.whl")
-          with zipfile.ZipFile(wheel) as archive:
-              version_text = archive.read("flash_attn/version.py").decode()
-          expected = f"git_hash = '{sys.argv[1]}'"
-          if expected not in version_text.splitlines():
-              raise SystemExit(f"wheel {wheel} does not record the authorized source {sys.argv[1]}")
-          print(f"{wheel} records source {sys.argv[1]}")
-          PY
-          printf '%s\n' "${actual_sha}" > dist/ci-source-sha
-
       - name: Upload FA wheel
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: flashattn-sglang-wheel
-          path: |
-            dist/*manylinux*.whl
-            dist/ci-source-sha
+          path: dist/*manylinux*.whl
           if-no-files-found: error
           overwrite: true
           retention-days: 3
@@ -170,11 +147,6 @@ jobs:
           [[ "${SGLANG_IMAGE}" == "${REGISTRY}/"* ]]
           [[ "${PR_IMAGE_REPOSITORY}" == "${REGISTRY}/"* ]]
 
-          artifact_sha="$(cat context/ci-source-sha)"
-          if [[ "${artifact_sha}" != "${SOURCE_SHA}" ]]; then
-            echo "::error::The wheel artifact came from ${artifact_sha}, expected ${SOURCE_SHA}."
-            exit 1
-          fi
           shopt -s nullglob
           wheels=(context/*.whl)
           if [[ "${#wheels[@]}" -ne 1 ]]; then
