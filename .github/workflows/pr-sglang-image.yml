@@ -196,6 +196,13 @@ jobs:
     runs-on: hygon-cpu
     timeout-minutes: 360
     steps:
+      - name: Check out trusted model list
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/ci
+          persist-credentials: false
+
       - name: Dispatch approved image and wait for Chef
         shell: bash
         env:
@@ -209,27 +216,12 @@ jobs:
           : "${GH_TOKEN:?}" "${SOURCE_SHA:?}" "${IMAGE_ID:?}"
           repo=HYGON-AI/inference-chef-das
           : "${RESULT_IMAGE:?}"
+          models="$(cat .github/ci/chef-models.json)"
           url=$(gh workflow run external-model-test.yml -R "$repo" --ref main \
             -f "image=$RESULT_IMAGE" -f "image_id=$IMAGE_ID" \
             -f "source_repo=$GITHUB_REPOSITORY" -f "source_pr=$PR_NUMBER" \
             -f "source_sha=$SOURCE_SHA" -f hardware=all \
-            -f models='[
-              {"hardware":"BW1000","model":"Qwen3-30B-A3B","quantization":"BF16","cookbook_id":362},
-              {"hardware":"BW1000","model":"Qwen3-32B","quantization":"BF16","cookbook_id":275},
-              {"hardware":"BW1000","model":"QwQ-32B","quantization":"BF16","cookbook_id":876},
-              {"hardware":"BW1000","model":"Qwen3.8-27B","quantization":"BF16","cookbook_id":292},
-              {"hardware":"BW1000","model":"Qwen3.8-27B","quantization":"INT8","cookbook_id":281},
-              {"hardware":"BW1000","model":"Qwen3.8-Flash-Next","quantization":"BF16","cookbook_id":298},
-              {"hardware":"BW1000","model":"Qwen3.8-Flash-Next","quantization":"INT8","cookbook_id":301},
-              {"hardware":"BW1100","model":"Qwen3.6-35B-A3B","quantization":"BF16","cookbook_id":289},
-              {"hardware":"BW1100","model":"Qwen3.6-35B-A3B","quantization":"FP8","cookbook_id":340},
-              {"hardware":"BW1100","model":"Qwen3.8-27B","quantization":"FP8","cookbook_id":325},
-              {"hardware":"BW1100","model":"Qwen3.8-Flash-Next","quantization":"FP8","cookbook_id":300},
-              {"hardware":"BW1100","model":"Qwen3.5-122B-A10B","quantization":"FP8","cookbook_id":328},
-              {"hardware":"BW1100","model":"Qwen3.5-27B","quantization":"FP8","cookbook_id":321},
-              {"hardware":"BW1100","model":"MiniMax-M2.7","quantization":"FP8","cookbook_id":916},
-              {"hardware":"BW1100","model":"Hy3","quantization":"FP8","cookbook_id":280}
-            ]')
+            -f models="$models")
           [[ "$url" =~ ^https://github[.]com/HYGON-AI/inference-chef-das/actions/runs/([0-9]+)$ ]] || {
             echo '::error::Missing Chef run URL. Check gh version and dispatched run.'
             exit 1
