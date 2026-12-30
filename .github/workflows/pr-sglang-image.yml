@@ -116,6 +116,9 @@ jobs:
           retention-days: 3
 
   publish-image:
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+      image_id: ${{ steps.publish.outputs.image_id }}
     name: Overlay FA into SGLang image
     needs: [authorize, build-wheel]
     runs-on: hygon-image-build
@@ -139,6 +142,7 @@ jobs:
           path: context
 
       - name: Build and push image
+        id: publish
         shell: bash
         env:
           HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
@@ -161,6 +165,9 @@ jobs:
             -t "${RESULT_IMAGE}" \
             context
           docker push "${RESULT_IMAGE}"
+          image_id=$(docker image inspect --format '{{.Id}}' "$RESULT_IMAGE")
+          echo "image=$RESULT_IMAGE" >> "$GITHUB_OUTPUT"
+          echo "image_id=$image_id" >> "$GITHUB_OUTPUT"
 
           printf '%s\n' "${RESULT_IMAGE}" > image-ref.txt
           echo "Pushed \`${RESULT_IMAGE}\`" >> "${GITHUB_STEP_SUMMARY}"
@@ -182,3 +189,58 @@ jobs:
           if [[ -n "${RESULT_IMAGE:-}" ]]; then docker image rm -f "${RESULT_IMAGE}" >/dev/null 2>&1; fi
           docker logout "${REGISTRY}" || true
           rm -rf -- context
+
+  model-test:
+    name: Chef · SGLang model regression
+    needs: [authorize, publish-image]
+    runs-on: hygon-cpu
+    timeout-minutes: 360
+    steps:
+      - name: Dispatch approved image and wait for Chef
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.CHEF_DISPATCH_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SOURCE_SHA: ${{ needs.authorize.outputs.source_sha }}
+          IMAGE_ID: ${{ needs.publish-image.outputs.image_id }}
+          RESULT_IMAGE: ${{ needs.publish-image.outputs.image }}
+        run: |
+          set -euo pipefail
+          : "${GH_TOKEN:?}" "${SOURCE_SHA:?}" "${IMAGE_ID:?}"
+          repo=HYGON-AI/inference-chef-das
+          : "${RESULT_IMAGE:?}"
+          url=$(gh workflow run external-model-test.yml -R "$repo" --ref main \
+            -f "image=$RESULT_IMAGE" -f "image_id=$IMAGE_ID" \
+            -f "source_repo=$GITHUB_REPOSITORY" -f "source_pr=$PR_NUMBER" \
+            -f "source_sha=$SOURCE_SHA" -f hardware=all \
+            -f models='[
+              {"hardware":"BW1000","model":"Qwen3-30B-A3B","quantization":"BF16","cookbook_id":362},
+              {"hardware":"BW1000","model":"Qwen3-32B","quantization":"BF16","cookbook_id":275},
+              {"hardware":"BW1000","model":"QwQ-32B","quantization":"BF16","cookbook_id":876},
+              {"hardware":"BW1000","model":"Qwen3.8-27B","quantization":"BF16","cookbook_id":292},
+              {"hardware":"BW1000","model":"Qwen3.8-27B","quantization":"INT8","cookbook_id":281},
+              {"hardware":"BW1000","model":"Qwen3.8-Flash-Next","quantization":"BF16","cookbook_id":298},
+              {"hardware":"BW1000","model":"Qwen3.8-Flash-Next","quantization":"INT8","cookbook_id":301},
+              {"hardware":"BW1100","model":"Qwen3.6-35B-A3B","quantization":"BF16","cookbook_id":289},
+              {"hardware":"BW1100","model":"Qwen3.6-35B-A3B","quantization":"FP8","cookbook_id":340},
+              {"hardware":"BW1100","model":"Qwen3.8-27B","quantization":"FP8","cookbook_id":325},
+              {"hardware":"BW1100","model":"Qwen3.8-Flash-Next","quantization":"FP8","cookbook_id":300},
+              {"hardware":"BW1100","model":"Qwen3.5-122B-A10B","quantization":"FP8","cookbook_id":328},
+              {"hardware":"BW1100","model":"Qwen3.5-27B","quantization":"FP8","cookbook_id":321},
+              {"hardware":"BW1100","model":"MiniMax-M2.7","quantization":"FP8","cookbook_id":916},
+              {"hardware":"BW1100","model":"Hy3","quantization":"FP8","cookbook_id":280}
+            ]')
+          [[ "$url" =~ ^https://github[.]com/HYGON-AI/inference-chef-das/actions/runs/([0-9]+)$ ]] || {
+            echo '::error::Missing Chef run URL. Check gh version and dispatched run.'
+            exit 1
+          }
+          id=${BASH_REMATCH[1]}
+          echo "[Chef 模型测试和报告]($url)" >> "$GITHUB_STEP_SUMMARY"
+          while true; do
+            state=$(gh api "repos/$repo/actions/runs/$id" --jq '.conclusion // .status')
+            case "$state" in
+              success) echo 'Chef PASS' >> "$GITHUB_STEP_SUMMARY"; break ;;
+              queued|in_progress|waiting|pending|requested) sleep 30 ;;
+              *) echo "::error::Chef did not pass ($state) $url"; exit 1 ;;
+            esac
+          done
