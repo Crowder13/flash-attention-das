@@ -193,43 +193,15 @@ jobs:
   model-test:
     name: Chef · SGLang model regression
     needs: [authorize, publish-image]
-    runs-on: hygon-cpu
-    timeout-minutes: 360
-    steps:
-      - name: Check out trusted model list and scripts
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ github.sha }}
-          sparse-checkout: |
-            .github/ci
-            .github/scripts
-          persist-credentials: false
-
-      - name: Dispatch approved image and wait for Chef
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.CHEF_DISPATCH_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          SOURCE_SHA: ${{ needs.authorize.outputs.source_sha }}
-          IMAGE_ID: ${{ needs.publish-image.outputs.image_id }}
-          RESULT_IMAGE: ${{ needs.publish-image.outputs.image }}
-        run: |
-          set -euo pipefail
-          : "${GH_TOKEN:?}" "${SOURCE_SHA:?}" "${IMAGE_ID:?}"
-          : "${RESULT_IMAGE:?}"
-          models="$(cat .github/ci/chef-models.json)"
-          bash .github/scripts/run-external-workflow.sh \
-            --repo HYGON-AI/inference-chef-das \
-            --workflow external-model-test.yml \
-            --ref main \
-            --match-title "PR ${PR_NUMBER} .*${SOURCE_SHA}\$" \
-            --summary-label 'Chef 模型测试和报告' \
-            --poll-interval 30 \
-            --timeout-seconds 21000 \
-            --field "image=${RESULT_IMAGE}" \
-            --field "image_id=${IMAGE_ID}" \
-            --field "source_repo=${GITHUB_REPOSITORY}" \
-            --field "source_pr=${PR_NUMBER}" \
-            --field "source_sha=${SOURCE_SHA}" \
-            --field hardware=all \
-            --field "models=${models}"
+    uses: HYGON-AI/ci-workflows/.github/workflows/chef-model-test.yml@57030a29e3d5da6c909d46115b5e033539fef42d
+    with:
+      source_repo: ${{ github.repository }}
+      source_pr: ${{ github.event.pull_request.number }}
+      source_sha: ${{ needs.authorize.outputs.source_sha }}
+      image: ${{ needs.publish-image.outputs.image }}
+      image_id: ${{ needs.publish-image.outputs.image_id }}
+      hardware: all
+      models_file: .github/ci/chef-models.json
+      models_ref: ${{ github.event.pull_request.base.sha }}
+    secrets:
+      CHEF_DISPATCH_TOKEN: ${{ secrets.CHEF_DISPATCH_TOKEN }}
