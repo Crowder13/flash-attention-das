@@ -217,16 +217,37 @@ jobs:
           repo=HYGON-AI/inference-chef-das
           : "${RESULT_IMAGE:?}"
           models="$(cat .github/ci/chef-models.json)"
-          url=$(gh workflow run external-model-test.yml -R "$repo" --ref main \
+
+          before_id=$(gh run list -R "$repo" --workflow external-model-test.yml \
+            --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId // 0')
+          before_id="${before_id:-0}"
+
+          gh workflow run external-model-test.yml -R "$repo" --ref main \
             -f "image=$RESULT_IMAGE" -f "image_id=$IMAGE_ID" \
             -f "source_repo=$GITHUB_REPOSITORY" -f "source_pr=$PR_NUMBER" \
             -f "source_sha=$SOURCE_SHA" -f hardware=all \
-            -f models="$models")
-          [[ "$url" =~ ^https://github[.]com/HYGON-AI/inference-chef-das/actions/runs/([0-9]+)$ ]] || {
-            echo '::error::Missing Chef run URL. Check gh version and dispatched run.'
+            -f models="$models"
+
+          id=""
+          url=""
+          for _ in {1..30}; do
+            while IFS=$'\t' read -r run_id title run_url; do
+              if (( run_id > before_id )) &&
+                 [[ "$title" == *"PR ${PR_NUMBER} "* && "$title" == *"$SOURCE_SHA"* ]]; then
+                id="$run_id"
+                url="$run_url"
+                break
+              fi
+            done < <(gh run list -R "$repo" --workflow external-model-test.yml \
+              --event workflow_dispatch --limit 30 --json databaseId,displayTitle,url \
+              --jq '.[] | "\(.databaseId)\t\(.displayTitle)\t\(.url)"')
+            if [[ -n "$id" ]]; then break; fi
+            sleep 10
+          done
+          if [[ -z "$id" || -z "$url" ]]; then
+            echo "::error::Could not find the dispatched Chef run for PR ${PR_NUMBER} and source ${SOURCE_SHA}."
             exit 1
-          }
-          id=${BASH_REMATCH[1]}
+          fi
           echo "[Chef 模型测试和报告]($url)" >> "$GITHUB_STEP_SUMMARY"
           while true; do
             state=$(gh api "repos/$repo/actions/runs/$id" --jq '.conclusion // .status')
