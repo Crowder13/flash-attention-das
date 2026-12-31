@@ -40,6 +40,11 @@ jobs:
       github.event_name == 'pull_request_target' &&
       github.event.label.name == 'run-hygon-ci'
     uses: ./.github/workflows/pr-authorize.yml
+    with:
+      pr_number: ${{ github.event.pull_request.number }}
+      head_sha: ${{ github.event.pull_request.head.sha }}
+      base_sha: ${{ github.event.pull_request.base.sha }}
+      label_actor: ${{ github.event.sender.login }}
 
   build-wheel:
     name: Build FA wheel (DTK 26.10 / Python 3.12 / Torch 2.13.0)
