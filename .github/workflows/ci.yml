@@ -35,7 +35,50 @@ jobs:
       (github.event_name == 'pull_request_target' &&
        github.event.pull_request.head.repo.full_name != github.repository &&
        github.event.label.name == 'run-hygon-ci')
-    uses: ./.github/workflows/pr-authorize.yml
+    runs-on: hygon-cpu
+    timeout-minutes: 20
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: Check out trusted base for fork merge resolution
+        if: github.event_name == 'pull_request_target'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Authorize and resolve the source commit
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL_ACTOR: ${{ github.event.sender.login }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          APPROVED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          sha="${GITHUB_SHA}"
+          if [[ "${GITHUB_EVENT_NAME}" == pull_request_target ]]; then
+            permission="$(curl -fsS --retry 3 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/collaborators/${LABEL_ACTOR}/permission" \
+              | sed -n 's/.*"permission"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p')"
+            case "${permission}" in
+              admin|write) ;;
+              *) echo "::error::run-hygon-ci must be applied by someone with repository write access."; exit 1 ;;
+            esac
+
+            # Read the merge object without checking out fork code on the CPU runner.
+            git fetch --no-tags --depth=1 origin "refs/pull/${PR_NUMBER}/merge"
+            sha="$(git rev-parse FETCH_HEAD)"
+            head="$(git cat-file -p "${sha}" | awk '/^$/ { body=1 } !body && /^parent / && ++parents == 2 { print $2 }')"
+            if [[ "${head}" != "${APPROVED_HEAD}" ]]; then
+              echo "::error::The PR head changed after labeling. Review the new head and apply run-hygon-ci again."
+              exit 1
+            fi
+          fi
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
 
   build:
     name: Build (DTK ${{ matrix.version.dtk }} / Python ${{ matrix.version.python }} / Torch ${{ matrix.version.torch }})
