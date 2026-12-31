@@ -196,11 +196,13 @@ jobs:
     runs-on: hygon-cpu
     timeout-minutes: 360
     steps:
-      - name: Check out trusted model list
+      - name: Check out trusted model list and scripts
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.sha }}
-          sparse-checkout: .github/ci
+          sparse-checkout: |
+            .github/ci
+            .github/scripts
           persist-credentials: false
 
       - name: Dispatch approved image and wait for Chef
@@ -214,46 +216,20 @@ jobs:
         run: |
           set -euo pipefail
           : "${GH_TOKEN:?}" "${SOURCE_SHA:?}" "${IMAGE_ID:?}"
-          repo=HYGON-AI/inference-chef-das
           : "${RESULT_IMAGE:?}"
           models="$(cat .github/ci/chef-models.json)"
-
-          before_id=$(gh run list -R "$repo" --workflow external-model-test.yml \
-            --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId // 0')
-          before_id="${before_id:-0}"
-
-          gh workflow run external-model-test.yml -R "$repo" --ref main \
-            -f "image=$RESULT_IMAGE" -f "image_id=$IMAGE_ID" \
-            -f "source_repo=$GITHUB_REPOSITORY" -f "source_pr=$PR_NUMBER" \
-            -f "source_sha=$SOURCE_SHA" -f hardware=all \
-            -f models="$models"
-
-          id=""
-          url=""
-          for _ in {1..30}; do
-            while IFS=$'\t' read -r run_id title run_url; do
-              if (( run_id > before_id )) &&
-                 [[ "$title" == *"PR ${PR_NUMBER} "* && "$title" == *"$SOURCE_SHA"* ]]; then
-                id="$run_id"
-                url="$run_url"
-                break
-              fi
-            done < <(gh run list -R "$repo" --workflow external-model-test.yml \
-              --event workflow_dispatch --limit 30 --json databaseId,displayTitle,url \
-              --jq '.[] | "\(.databaseId)\t\(.displayTitle)\t\(.url)"')
-            if [[ -n "$id" ]]; then break; fi
-            sleep 10
-          done
-          if [[ -z "$id" || -z "$url" ]]; then
-            echo "::error::Could not find the dispatched Chef run for PR ${PR_NUMBER} and source ${SOURCE_SHA}."
-            exit 1
-          fi
-          echo "[Chef 模型测试和报告]($url)" >> "$GITHUB_STEP_SUMMARY"
-          while true; do
-            state=$(gh api "repos/$repo/actions/runs/$id" --jq '.conclusion // .status')
-            case "$state" in
-              success) echo 'Chef PASS' >> "$GITHUB_STEP_SUMMARY"; break ;;
-              queued|in_progress|waiting|pending|requested) sleep 30 ;;
-              *) echo "::error::Chef did not pass ($state) $url"; exit 1 ;;
-            esac
-          done
+          bash .github/scripts/run-external-workflow.sh \
+            --repo HYGON-AI/inference-chef-das \
+            --workflow external-model-test.yml \
+            --ref main \
+            --match-title "PR ${PR_NUMBER} .*${SOURCE_SHA}\$" \
+            --summary-label 'Chef 模型测试和报告' \
+            --poll-interval 30 \
+            --timeout-seconds 21000 \
+            --field "image=${RESULT_IMAGE}" \
+            --field "image_id=${IMAGE_ID}" \
+            --field "source_repo=${GITHUB_REPOSITORY}" \
+            --field "source_pr=${PR_NUMBER}" \
+            --field "source_sha=${SOURCE_SHA}" \
+            --field hardware=all \
+            --field "models=${models}"
