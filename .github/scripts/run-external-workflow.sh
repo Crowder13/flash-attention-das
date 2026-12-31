@@ -10,22 +10,23 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: run-external-workflow.sh --repo OWNER/REPO --workflow FILE [options]
+Usage: run-external-workflow.sh --repo OWNER/REPO --workflow FILE --match-title REGEX [options]
 
 Required:
   --repo OWNER/REPO          Repository containing the workflow
   --workflow FILE            Workflow file name, e.g. external-model-test.yml
+  --match-title REGEX        Match the new run's displayTitle (ERE); make it unique per invocation
 
 Options:
   --ref REF                  Git ref to dispatch (default: main)
   --field KEY=VALUE          Workflow input; may be repeated
-  --match-title REGEX        Match the new run's displayTitle (ERE)
   --poll-interval SECONDS    Poll interval after the run is found (default: 30)
   --timeout-seconds SECONDS  Overall dispatch + wait timeout (default: 21600)
   --summary-label LABEL      Append a Markdown link to GITHUB_STEP_SUMMARY
   -h, --help                 Show this help
 
-Prints the run URL on success. Diagnostics go to stderr.
+Prints the run URL on success. Diagnostics go to stderr. When GITHUB_OUTPUT is
+set, writes run_id and run_url outputs for the calling job.
 EOF
 }
 
@@ -53,7 +54,7 @@ while (($# > 0)); do
   esac
 done
 
-: "${REPO:?}"; : "${WORKFLOW:?}"; : "${REF:?}"
+: "${REPO:?}"; : "${WORKFLOW:?}"; : "${REF:?}"; : "${MATCH_TITLE:?}"
 [[ "${POLL_INTERVAL}" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid --poll-interval" >&2; exit 2; }
 [[ "${TIMEOUT_SECONDS}" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid --timeout-seconds" >&2; exit 2; }
 command -v gh >/dev/null 2>&1 || { echo "gh CLI is required" >&2; exit 127; }
@@ -72,19 +73,25 @@ deadline=$((SECONDS + TIMEOUT_SECONDS))
 run_id=""
 run_url=""
 while ((SECONDS < deadline)); do
+  candidates=()
   while IFS=$'\t' read -r candidate_id title candidate_url; do
     [[ "${candidate_id}" =~ ^[0-9]+$ ]] || continue
     ((candidate_id > before_id)) || continue
-    if [[ -n "${MATCH_TITLE}" ]]; then
-      if ! [[ "${title}" =~ ${MATCH_TITLE} ]]; then continue; fi
-    fi
-    run_id="${candidate_id}"
-    run_url="${candidate_url}"
-    break
+    if ! [[ "${title}" =~ ${MATCH_TITLE} ]]; then continue; fi
+    candidates+=("${candidate_id}"$'\t'"${candidate_url}")
   done < <(gh run list -R "${REPO}" --workflow "${WORKFLOW}" --event workflow_dispatch \
     --limit 30 --json databaseId,displayTitle,url \
-    --jq '.[] | "\(.databaseId)\t\(.displayTitle)\t\(.url)"')
-  [[ -n "${run_id}" ]] && break
+    --jq '.[] | "\(.databaseId)\t\(.displayTitle)\t\(.url)"' | sort -t $'\t' -k1,1n)
+
+  if ((${#candidates[@]} > 1)); then
+    echo "::error::Found ${#candidates[@]} new runs matching --match-title after dispatch; cannot determine which run belongs to this call. Use a unique title or check manually:" >&2
+    printf '  %s\n' "${candidates[@]}" >&2
+    exit 1
+  fi
+  if ((${#candidates[@]} == 1)); then
+    IFS=$'\t' read -r run_id run_url <<< "${candidates[0]}"
+    break
+  fi
   sleep 5
 done
 
@@ -94,6 +101,9 @@ if [[ -z "${run_id}" || -z "${run_url}" ]]; then
 fi
 
 echo "Dispatched ${REPO}/${WORKFLOW}: ${run_url}" >&2
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  printf 'run_id=%s\nrun_url=%s\n' "${run_id}" "${run_url}" >> "${GITHUB_OUTPUT}"
+fi
 if [[ -n "${SUMMARY_LABEL}" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
   printf '[%s](%s)\n' "${SUMMARY_LABEL}" "${run_url}" >> "${GITHUB_STEP_SUMMARY}"
 fi
